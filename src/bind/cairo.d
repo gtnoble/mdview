@@ -1,0 +1,97 @@
+/// D bindings for the Cairo 2D graphics library.
+/// Only the subset needed by mdview is declared.
+module bind.cairo;
+
+import bind.xcb : xcb_connection_t, xcb_drawable_t, xcb_visualtype_t;
+
+extern(C) nothrow @nogc:
+
+// ── Opaque handles ────────────────────────────────────────────────────────────
+
+struct cairo_t;
+struct cairo_surface_t;
+struct cairo_font_options_t;
+
+// ── Enums ─────────────────────────────────────────────────────────────────────
+
+enum cairo_status_t : int {
+    CAIRO_STATUS_SUCCESS = 0,
+}
+
+enum cairo_format_t : int {
+    CAIRO_FORMAT_ARGB32 = 0,
+    CAIRO_FORMAT_RGB24  = 1,
+    CAIRO_FORMAT_A8     = 2,
+}
+
+enum cairo_operator_t : int {
+    CAIRO_OPERATOR_OVER  = 2,
+    CAIRO_OPERATOR_SOURCE = 1,
+}
+
+// ── Surface creation ──────────────────────────────────────────────────────────
+
+cairo_surface_t* cairo_xcb_surface_create(
+    xcb_connection_t* connection,
+    xcb_drawable_t   drawable,
+    xcb_visualtype_t* visual,
+    int width, int height);
+
+void cairo_xcb_surface_set_size(
+    cairo_surface_t* surface, int width, int height);
+
+cairo_surface_t* cairo_image_surface_create(
+    cairo_format_t format, int width, int height);
+
+cairo_surface_t* cairo_image_surface_create_for_data(
+    ubyte* data, cairo_format_t format,
+    int width, int height, int stride);
+
+cairo_surface_t* cairo_surface_create_similar(
+    cairo_surface_t* other, int content, int width, int height);
+
+void cairo_surface_destroy(cairo_surface_t* surface);
+void cairo_surface_flush(cairo_surface_t* surface);
+void cairo_surface_mark_dirty(cairo_surface_t* surface);
+
+int cairo_image_surface_get_width(cairo_surface_t* surface);
+int cairo_image_surface_get_height(cairo_surface_t* surface);
+
+// ── Context ───────────────────────────────────────────────────────────────────
+
+cairo_t* cairo_create(cairo_surface_t* target);
+void     cairo_destroy(cairo_t* cr);
+void     cairo_save(cairo_t* cr);
+void     cairo_restore(cairo_t* cr);
+
+// ── Transforms ───────────────────────────────────────────────────────────────
+
+void cairo_translate(cairo_t* cr, double tx, double ty);
+void cairo_scale(cairo_t* cr, double sx, double sy);
+
+// ── Clipping ─────────────────────────────────────────────────────────────────
+
+void cairo_rectangle(cairo_t* cr, double x, double y, double w, double h);
+void cairo_clip(cairo_t* cr);
+void cairo_reset_clip(cairo_t* cr);
+
+// ── Source colour ─────────────────────────────────────────────────────────────
+
+void cairo_set_source_rgb(cairo_t* cr, double r, double g, double b);
+void cairo_set_source_rgba(cairo_t* cr, double r, double g, double b, double a);
+void cairo_set_source_surface(cairo_t* cr, cairo_surface_t* surface, double x, double y);
+
+// ── Path / painting ───────────────────────────────────────────────────────────
+
+void cairo_move_to(cairo_t* cr, double x, double y);
+void cairo_line_to(cairo_t* cr, double x, double y);
+void cairo_new_path(cairo_t* cr);
+void cairo_close_path(cairo_t* cr);
+
+void cairo_paint(cairo_t* cr);
+void cairo_fill(cairo_t* cr);
+void cairo_fill_preserve(cairo_t* cr);
+void cairo_stroke(cairo_t* cr);
+
+void cairo_set_line_width(cairo_t* cr, double width);
+void cairo_set_operator(cairo_t* cr, cairo_operator_t op);

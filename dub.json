@@ -1,0 +1,20 @@
+{
+    "name": "mdview",
+    "description": "Minimalist markdown viewer with Unix/Plan 9 philosophy",
+    "authors": ["mdview contributors"],
+    "license": "MIT",
+    "targetType": "executable",
+    "targetName": "mdview",
+    "sourcePaths": ["src"],
+    "dependencies": {
+        "commonmark-d": "~>1.0.10"
+    },
+    "libs": ["xcb", "gobject-2.0", "glib-2.0"],
+    "lflags": [
+        "-l:libcairo.so.2",
+        "-l:libpango-1.0.so.0",
+        "-l:libpangocairo-1.0.so.0",
+        "-l:libxcb-keysyms.so.1",
+        "-l:libxcb-icccm.so.4"
+    ]
+}
