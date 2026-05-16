@@ -4,8 +4,9 @@
 module app.layout;
 
 import app.document;
-import app.mathrender : MathCache, MathEntry, INLINE_MATH_SCALE;
-import app.scroll : SCROLL_MARGIN;
+import app.mathrender  : MathCache, MathEntry, INLINE_MATH_SCALE;
+import app.imagerender : ImageCache, ImageEntry;
+import app.scroll      : SCROLL_MARGIN;
 
 // ── Colour ────────────────────────────────────────────────────────────────────
 
@@ -51,30 +52,52 @@ struct FontSpec {
     int    pts;   /// point size
 }
 
-enum BODY_FONT  = FontSpec("Sans",             12);
-enum MONO_FONT  = FontSpec("Monospace",        11);
-enum H_FONT     = FontSpec("Sans Bold",        12); // size overridden per level
+enum BODY_FONT    = FontSpec("Sans",        12);
+enum MONO_FONT    = FontSpec("Monospace",   11);
+enum H_FONT       = FontSpec("Sans Bold",   12); // size overridden per level
+enum CAPTION_FONT = FontSpec("Sans Italic", 10); /// Image caption
 
 /// Heading sizes in points
 static immutable int[7] HEADING_PTS = [0, 24, 20, 17, 14, 13, 12];
 
-// ── Inline math placeholder ───────────────────────────────────────────────────
+// ── Shape insets (inline math and inline images) ──────────────────────────────
 
-/// Describes one math image embedded inside a TextSpan DrawCmd.
+/// Discriminator for ShapeInset.
+enum ShapeKind { Math, Image }
+
+/// Describes one non-text object embedded inline inside a TextSpan DrawCmd.
 ///
-/// When the renderer builds a PangoLayout for a TextSpan, each MathInset
-/// becomes a PangoAttrShape attribute at the U+FFFC placeholder position.
-/// After show_layout() the renderer queries pango_layout_index_to_pos() to
-/// find the final screen position and paints the recording surface there.
-struct MathInset {
-    string expr;        /// Raw LaTeX source (cache lookup key)
-    bool   isDisplay;   /// true → display-style entry in MathCache
-    int    byteIndex;   /// Byte offset of U+FFFC in the layout's logical text
-    int    wPango;      /// Shape width  in Pango units (scale already applied)
-    int    hPango;      /// Shape height in Pango units (scale already applied)
-    int    risePango;   /// Rise above baseline in Pango units (= ascent × PANGO_SCALE)
-    double scale;       /// Cairo scale factor to apply when painting the surface
+/// Both math expressions and images are placed as U+FFFC (OBJECT REPLACEMENT
+/// CHARACTER) placeholders in the Pango layout.  A PangoAttrShape attribute
+/// at the placeholder position tells Pango exactly how much space to reserve
+/// so wrapping and baseline alignment are correct.
+///
+/// After pango_cairo_show_layout() the renderer queries
+/// pango_layout_index_to_pos() to find each placeholder's final screen
+/// position and paints the surface (recording surface for math, image surface
+/// for images) at that location.
+struct ShapeInset {
+    ShapeKind kind;
+
+    // ── Shared geometry ───────────────────────────────────────────────────────
+    int byteIndex;   /// Byte offset of U+FFFC in the layout's logical text
+    int wPango;      /// Shape width  in Pango units
+    int hPango;      /// Shape height in Pango units
+    int risePango;   /// Distance from image top to baseline, Pango units
+    double scale;    /// Cairo scale to apply when painting
+
+    // ── Math-specific ─────────────────────────────────────────────────────────
+    string mathExpr;      /// Raw LaTeX (cache lookup key)
+    bool   mathIsDisplay; /// true for display-mode math
+
+    // ── Image-specific ────────────────────────────────────────────────────────
+    string imageUrl;  /// URL / path (ImageCache lookup key)
 }
+
+// Keep the old name as an alias so external code that already uses MathInset
+// continues to compile without changes.
+deprecated("Use ShapeInset instead")
+alias MathInset = ShapeInset;
 
 // ── Draw commands ─────────────────────────────────────────────────────────────
 
@@ -84,6 +107,7 @@ enum DrawKind {
     Rule,        /// Horizontal rule
     TableBlock,  /// Full table — renderer does two-pass measure+draw
     MathImage,   /// Standalone display-math image (BlockKind.Math)
+    ImageBlock,  /// Standalone image (standalone paragraph with single image)
 }
 
 struct DrawCmd {
@@ -101,8 +125,8 @@ struct DrawCmd {
     Colour   fg;
     bool     isMarkup; /// text contains Pango markup
 
-    // TextSpan — inline math insets (empty when no math is present)
-    MathInset[] mathInsets;
+    // TextSpan — inline shape insets (math and/or images; empty when none)
+    ShapeInset[] shapeInsets;
 
     // TableBlock only: the TableRow children of the Table block
     const(Block)[] tableRows;
@@ -111,6 +135,11 @@ struct DrawCmd {
     string mathExpr;      /// Raw LaTeX source
     bool   mathIsDisplay; /// Always true for MathImage; kept for symmetry
     double mathScale;     /// Scale factor for cairo_scale() at paint time
+
+    // ImageBlock only
+    string imageUrl;  /// Source URL / path
+    string imageAlt;  /// Alt text (used as caption when non-empty)
+    double imageScale;/// Scale factor to apply at paint time (fit-to-width)
 }
 
 // ── Layout context ────────────────────────────────────────────────────────────
@@ -121,11 +150,11 @@ alias MeasureFunc = int delegate(
     string text, FontSpec font, int width, bool isMarkup);
 
 /// Extended measurement delegate: like MeasureFunc but also installs
-/// PangoAttrShape attributes for any inline math, so Pango's line-breaking
-/// accounts for the true dimensions of each math image.
+/// PangoAttrShape attributes for any inline shape insets, so Pango's
+/// line-breaking accounts for the true dimensions of each inset.
 alias MeasureFuncInsets = int delegate(
     string text, FontSpec font, int width, bool isMarkup,
-    const(MathInset)[] insets);
+    const(ShapeInset)[] insets);
 
 struct LayoutState {
     int         contentW;                    /// Available width for text in pixels
@@ -135,6 +164,7 @@ struct LayoutState {
     MeasureFunc       measureFunc;           /// Pango measurement oracle (may be null)
     MeasureFuncInsets measureFuncInsets;     /// Extended oracle with shape attrs (may be null)
     MathCache*        mathCache;             /// Pre-rendered math (null = no math support)
+    ImageCache*       imageCache;            /// Loaded images (null = no image support)
 
     /// Measure plain text height.
     int measure(string text, FontSpec font, int width, bool isMarkup = true) {
@@ -143,11 +173,10 @@ struct LayoutState {
         return estimateTextH(font.pts);
     }
 
-    /// Measure text height with inline math shape attributes applied.
-    /// Falls back to plain measure when no insets or no extended oracle.
+    /// Measure text height with inline shape insets applied.
     int measureWithInsets(
         string text, FontSpec font, int width, bool isMarkup,
-        const(MathInset)[] insets)
+        const(ShapeInset)[] insets)
     {
         if (insets.length > 0 && measureFuncInsets !is null)
             return measureFuncInsets(text, font, width, isMarkup, insets);
@@ -159,14 +188,12 @@ struct LayoutState {
 
 /// Convert a Document into a flat list of DrawCmds.
 /// contentW is the full window width; layout subtracts margins internally.
-/// Provide measureFunc (from the renderer) for accurate block heights.
-/// Provide measureFuncInsets for accurate heights in paragraphs with math.
-/// Provide mathCache (from the window) to enable Lasem math rendering.
 DrawCmd[] layout(
     const Document doc, int contentW,
     MeasureFunc       measureFunc       = null,
     MeasureFuncInsets measureFuncInsets = null,
-    MathCache*        mathCache         = null)
+    MathCache*        mathCache         = null,
+    ImageCache*       imageCache        = null)
 {
     DrawCmd[]   cmds;
     LayoutState st;
@@ -175,6 +202,7 @@ DrawCmd[] layout(
     st.measureFunc       = measureFunc;
     st.measureFuncInsets = measureFuncInsets;
     st.mathCache         = mathCache;
+    st.imageCache        = imageCache;
 
     foreach (ref blk; doc.blocks)
         layoutBlock(cmds, st, blk, 0);
@@ -183,7 +211,6 @@ DrawCmd[] layout(
 }
 
 /// Total height of the laid-out document in pixels.
-/// Call after layout() using the last cmd's bottom edge.
 int docHeight(const DrawCmd[] cmds, int padH = 8) {
     if (cmds.length == 0) return 0;
     int maxY = 0;
@@ -206,40 +233,49 @@ private void layoutBlock(
     case BlockKind.Heading:
         immutable int pts   = HEADING_PTS[blk.level];
         immutable auto font = FontSpec(H_FONT.desc, pts);
-        auto span = buildSpan(blk.inlines, st.mathCache);
+        auto span = buildSpan(blk.inlines, st.mathCache, st.imageCache,
+                              estimateTextH(pts));
         immutable int hH = st.measureWithInsets(span.markup, font, w, true, span.insets);
         DrawCmd cmd;
-        cmd.kind       = DrawKind.TextSpan;
-        cmd.x          = x; cmd.y = st.cursor; cmd.w = w; cmd.h = hH;
-        cmd.bg         = BG;
-        cmd.text       = span.markup;
-        cmd.font       = font;
-        cmd.fg         = HEADING_C;
-        cmd.isMarkup   = true;
-        cmd.mathInsets = span.insets;
+        cmd.kind        = DrawKind.TextSpan;
+        cmd.x           = x; cmd.y = st.cursor; cmd.w = w; cmd.h = hH;
+        cmd.bg          = BG;
+        cmd.text        = span.markup;
+        cmd.font        = font;
+        cmd.fg          = HEADING_C;
+        cmd.isMarkup    = true;
+        cmd.shapeInsets = span.insets;
         cmds ~= cmd;
         st.cursor += hH + st.padH;
         break;
 
     case BlockKind.Paragraph:
-        auto span = buildSpan(blk.inlines, st.mathCache);
+        // Detect standalone-image paragraph: exactly one inline, it's an image.
+        if (blk.inlines.length == 1 &&
+            blk.inlines[0].kind == InlineKind.Image)
+        {
+            layoutStandaloneImage(cmds, st, blk.inlines[0], x, w);
+            break;
+        }
+        auto span = buildSpan(blk.inlines, st.mathCache, st.imageCache,
+                              estimateTextH(BODY_FONT.pts));
         immutable int pH = st.measureWithInsets(span.markup, BODY_FONT, w, true, span.insets);
         DrawCmd cmd;
-        cmd.kind       = DrawKind.TextSpan;
-        cmd.x          = x; cmd.y = st.cursor; cmd.w = w; cmd.h = pH;
-        cmd.bg         = BG;
-        cmd.text       = span.markup;
-        cmd.font       = BODY_FONT;
-        cmd.fg         = FG;
-        cmd.isMarkup   = true;
-        cmd.mathInsets = span.insets;
+        cmd.kind        = DrawKind.TextSpan;
+        cmd.x           = x; cmd.y = st.cursor; cmd.w = w; cmd.h = pH;
+        cmd.bg          = BG;
+        cmd.text        = span.markup;
+        cmd.font        = BODY_FONT;
+        cmd.fg          = FG;
+        cmd.isMarkup    = true;
+        cmd.shapeInsets = span.insets;
         cmds ~= cmd;
         st.cursor += pH + st.padH;
         break;
 
     case BlockKind.CodeBlock:
         immutable int codeH  = st.measure(blk.text, MONO_FONT, w, false);
-        immutable int blockH = codeH + 8; // 4px top + 4px bottom padding
+        immutable int blockH = codeH + 8;
         cmds ~= DrawCmd(
             DrawKind.FillRect, x - 8, st.cursor - 4, w + 16, blockH + 8,
             CODE_BG, "", MONO_FONT, CODE_FG, false);
@@ -250,39 +286,33 @@ private void layoutBlock(
         break;
 
     case BlockKind.Blockquote:
-        // Left accent bar
-        int qStart = st.cursor;
+        int qStart    = st.cursor;
+        int qCmdStart = cast(int)cmds.length;
         foreach (ref child; blk.children)
             layoutBlock(cmds, st, child, indent + 24);
         int qH = st.cursor - qStart;
-        cmds ~= DrawCmd(
-            DrawKind.FillRect, x, qStart, 4, qH,
-            QUOTE_BAR, "", BODY_FONT, FG, false);
-        // Subtle background
-        cmds ~= DrawCmd(
+        // Insert background rects BEFORE children so content paints on top.
+        auto bgCmd  = DrawCmd(
             DrawKind.FillRect, x, qStart, w, qH,
             QUOTE_BG, "", BODY_FONT, FG, false);
-        // Re-insert the accent bar on top (Z-order: emit it again, renderer
-        // paints in order so last wins — swap to front here)
-        // Simple approach: move the two fills before the children's text cmds
-        // TODO: proper Z ordering; for now bar is visible enough
+        auto barCmd = DrawCmd(
+            DrawKind.FillRect, x, qStart, 4, qH,
+            QUOTE_BAR, "", BODY_FONT, FG, false);
+        cmds = cmds[0 .. qCmdStart] ~ [bgCmd, barCmd] ~ cmds[qCmdStart .. $];
         break;
 
     case BlockKind.BulletList:
     case BlockKind.OrderedList:
-        int n = 1;
+        int n = blk.start > 0 ? blk.start : 1;
         foreach (ref child; blk.children) {
-            // Bullet / number prefix
             import std.format : format;
             string bullet = (blk.kind == BlockKind.BulletList)
                 ? "•" : format!"%d."(n++);
             cmds ~= DrawCmd(
                 DrawKind.TextSpan, x, st.cursor, 20, 0,
                 BG, bullet, BODY_FONT, FG, false);
-            // Save cursor, lay out item content with extra indent
             int itemStart = st.cursor;
             layoutBlock(cmds, st, child, indent + 28);
-            // If item produced no height advance (empty item), advance manually
             if (st.cursor == itemStart)
                 st.cursor += st.measure("M", BODY_FONT, w) + st.padH;
         }
@@ -290,20 +320,20 @@ private void layoutBlock(
 
     case BlockKind.ListItem:
         foreach (ref child; blk.children)
-            layoutBlock(cmds, st, child, 0);
-        // Flat inlines (leaf list item — tight list)
+            layoutBlock(cmds, st, child, indent);
         if (blk.children.length == 0 && blk.inlines.length > 0) {
-            auto span = buildSpan(blk.inlines, st.mathCache);
+            auto span = buildSpan(blk.inlines, st.mathCache, st.imageCache,
+                                  estimateTextH(BODY_FONT.pts));
             immutable int liH = st.measureWithInsets(span.markup, BODY_FONT, w, true, span.insets);
             DrawCmd cmd;
-            cmd.kind       = DrawKind.TextSpan;
-            cmd.x          = x; cmd.y = st.cursor; cmd.w = w; cmd.h = liH;
-            cmd.bg         = BG;
-            cmd.text       = span.markup;
-            cmd.font       = BODY_FONT;
-            cmd.fg         = FG;
-            cmd.isMarkup   = true;
-            cmd.mathInsets = span.insets;
+            cmd.kind        = DrawKind.TextSpan;
+            cmd.x           = x; cmd.y = st.cursor; cmd.w = w; cmd.h = liH;
+            cmd.bg          = BG;
+            cmd.text        = span.markup;
+            cmd.font        = BODY_FONT;
+            cmd.fg          = FG;
+            cmd.isMarkup    = true;
+            cmd.shapeInsets = span.insets;
             cmds ~= cmd;
             st.cursor += liH + st.padH;
         }
@@ -317,7 +347,6 @@ private void layoutBlock(
         break;
 
     case BlockKind.Math:
-        // Block-level display math — rendered as a standalone image.
         MathEntry* entry = (st.mathCache !is null)
             ? st.mathCache.lookup(blk.text, true)
             : null;
@@ -325,15 +354,14 @@ private void layoutBlock(
             immutable int mW = cast(int)entry.w;
             immutable int mH = cast(int)entry.h;
             DrawCmd cmd;
-            cmd.kind         = DrawKind.MathImage;
-            cmd.x            = x; cmd.y = st.cursor; cmd.w = mW; cmd.h = mH;
-            cmd.mathExpr     = blk.text;
+            cmd.kind          = DrawKind.MathImage;
+            cmd.x             = x; cmd.y = st.cursor; cmd.w = mW; cmd.h = mH;
+            cmd.mathExpr      = blk.text;
             cmd.mathIsDisplay = true;
-            cmd.mathScale    = entry.scale;
+            cmd.mathScale     = entry.scale;
             cmds ~= cmd;
             st.cursor += mH + st.padH;
         } else {
-            // Fallback: render as a code-style block
             immutable int mH = st.measure(blk.text, MONO_FONT, w, false);
             cmds ~= DrawCmd(
                 DrawKind.TextSpan, x, st.cursor, w, mH,
@@ -347,21 +375,73 @@ private void layoutBlock(
         break;
 
     case BlockKind.TableRow, BlockKind.TableCell:
-        // Only reached directly if the tree is malformed; skip silently.
         break;
     }
 }
 
+// ── Standalone image layout ───────────────────────────────────────────────────
+
+/// Emit an ImageBlock DrawCmd (and optional caption) for a paragraph that
+/// contains only a single image inline.
+private void layoutStandaloneImage(
+    ref DrawCmd[] cmds, ref LayoutState st,
+    const ref Inline img, int x, int w)
+{
+    immutable string url = img.url;
+    immutable string alt = img.text;
+
+    // Determine display size.
+    double dispW, dispH, scale;
+    ImageEntry* entry = (st.imageCache !is null) ? st.imageCache.lookup(url) : null;
+    if (entry !is null && entry.surface !is null) {
+        scale = (entry.w > w) ? cast(double)w / entry.w : 1.0;
+        dispW = entry.w * scale;
+        dispH = entry.h * scale;
+    } else {
+        // No image loaded — emit a placeholder rect (renderer draws grey box).
+        dispW = w;
+        dispH = cast(double)estimateTextH(BODY_FONT.pts) * 3;
+        scale = 1.0;
+    }
+
+    DrawCmd imgCmd;
+    imgCmd.kind       = DrawKind.ImageBlock;
+    imgCmd.x          = x;
+    imgCmd.y          = st.cursor;
+    imgCmd.w          = cast(int)dispW;
+    imgCmd.h          = cast(int)dispH;
+    imgCmd.imageUrl   = url;
+    imgCmd.imageAlt   = alt;
+    imgCmd.imageScale = scale;
+    cmds ~= imgCmd;
+    st.cursor += cast(int)dispH;
+
+    // Caption: render alt text below the image in small italic font.
+    if (alt.length > 0) {
+        immutable int capH = st.measure(alt, CAPTION_FONT, w);
+        DrawCmd capCmd;
+        capCmd.kind     = DrawKind.TextSpan;
+        capCmd.x        = x;
+        capCmd.y        = st.cursor + 4;  // 4px gap between image and caption
+        capCmd.w        = w;
+        capCmd.h        = capH;
+        capCmd.bg       = BG;
+        capCmd.text     = escapeMarkup(alt);
+        capCmd.font     = CAPTION_FONT;
+        capCmd.fg       = FG;
+        capCmd.isMarkup = true;
+        cmds ~= capCmd;
+        st.cursor += 4 + capH;
+    }
+
+    st.cursor += st.padH;
+}
+
 // ── Table layout ──────────────────────────────────────────────────────────────
-// The renderer owns table rendering (two-pass measure+draw), but the layout
-// engine must know the exact table height so the next block starts at the
-// right Y.  We replicate the renderer's row-height calculation here using
-// st.measure so both agree on the final height.
 
 private void layoutTable(ref DrawCmd[] cmds, ref LayoutState st, const ref Block tbl) {
     if (tbl.children.length == 0) return;
 
-    // Column count from widest row
     int numCols = 0;
     foreach (ref row; tbl.children)
         if (cast(int)row.children.length > numCols)
@@ -370,34 +450,27 @@ private void layoutTable(ref DrawCmd[] cmds, ref LayoutState st, const ref Block
 
     immutable int totalW = st.contentW;
     immutable int colW   = totalW / numCols;
-    // Use the shared table geometry constants so this stays in sync with drawTable.
     immutable int padH   = TBL_PAD_H;
     immutable int padV   = TBL_PAD_V;
 
-    // Measure every row exactly as drawTable will, accumulating the real height.
-    int totalH = 1; // 1px top border
+    int totalH = 1;
     foreach (ref row; tbl.children) {
         immutable bool isHeader = row.level == 1;
         int rowH = 0;
         foreach (ci, ref cell; row.children) {
             if (cast(int)ci >= numCols) break;
-            // Cell content width — must match renderer's cellWidth()
             immutable int cw = (cast(int)ci == numCols - 1)
                 ? totalW - cast(int)ci * colW - padH * 2
                 : colW - padH * 2;
-            auto span = buildSpan(cell.inlines, st.mathCache);
+            auto span = buildSpan(cell.inlines, st.mathCache, st.imageCache,
+                                  estimateTextH(BODY_FONT.pts));
             string markup = isHeader ? "<b>" ~ span.markup ~ "</b>" : span.markup;
-            // For header cells the <b> tag wraps the whole span; the inset byte
-            // indices already point into span.markup's logical text, which is the
-            // same logical text Pango sees whether or not the <b> wrapper is there
-            // (the wrapper adds no logical characters).  So we can pass span.insets
-            // directly.
             immutable int h = st.measureWithInsets(markup, BODY_FONT, cw, true, span.insets)
                               + padV * 2;
             if (h > rowH) rowH = h;
         }
         if (rowH < TBL_MIN_ROW) rowH = TBL_MIN_ROW;
-        totalH += rowH + 1; // row height + 1px bottom border
+        totalH += rowH + 1;
     }
 
     DrawCmd cmd;
@@ -412,80 +485,76 @@ private void layoutTable(ref DrawCmd[] cmds, ref LayoutState st, const ref Block
     st.cursor += totalH + st.padH;
 }
 
-// ── Inline → Pango markup (with math insets) ──────────────────────────────────
+// ── Inline → Pango markup (with shape insets) ─────────────────────────────────
 
-/// Result of converting an inline list when a MathCache is available.
+/// Result of converting an inline list when caches are available.
 package struct InlineSpan {
-    string      markup;  /// Pango markup with U+FFFC placeholders for math
-    MathInset[] insets;  /// One entry per math placeholder; empty = no math
+    string       markup;  /// Pango markup with U+FFFC placeholders
+    ShapeInset[] insets;  /// One entry per placeholder; empty = no insets
 }
 
 /// Build markup and insets for a list of inlines.
-/// When mathCache is null or contains no entry for an expression, falls back
-/// to the monospace $…$ representation for that expression.
-package InlineSpan buildSpan(const Inline[] inlines, MathCache* mathCache) {
-    if (mathCache is null)
+/// lineHeight is used to scale inline images to a sensible size.
+package InlineSpan buildSpan(
+    const Inline[] inlines,
+    MathCache*     mathCache,
+    ImageCache*    imageCache = null,
+    int            lineHeight = 0)
+{
+    if (mathCache is null && imageCache is null)
         return InlineSpan(inlinesToMarkup(inlines), null);
 
     SpanBuilder b;
     b.reserve(256);
     foreach (ref il; inlines)
-        appendSpanInline(b, il, mathCache);
+        appendSpanInline(b, il, mathCache, imageCache, lineHeight);
     return b.result();
 }
 
 // ── SpanBuilder ───────────────────────────────────────────────────────────────
-// Builds a Pango markup string in parallel with tracking the logical text
-// position (markup tags stripped).  The logical position is used as the byte
-// index for PangoAttrShape, which must index into the plain text that Pango
-// sees after parsing the markup.
 
 private struct SpanBuilder {
     import std.array : Appender;
 
     private Appender!string markup_;
-    private int             logicalPos_; // bytes of logical text emitted so far
-    private MathInset[]     insets_;
+    private int             logicalPos_;
+    private ShapeInset[]    insets_;
 
     void reserve(size_t n) { markup_.reserve(n); }
 
-    /// Append escaped text to the markup; advance logical position.
     void putText(string raw) {
         markup_.put(escapeMarkup(raw));
         logicalPos_ += cast(int)raw.length;
     }
 
-    /// Append a single logical character as a literal markup character.
     void putChar(char c) {
         markup_.put(c);
         logicalPos_ += 1;
     }
 
-    /// Append a markup tag (open or close); does NOT advance logical position.
     void putTag(string tag) {
         markup_.put(tag);
     }
 
-    /// Append a math placeholder: U+FFFC in both markup and logical text,
-    /// then record a MathInset with the shape dimensions.
+    /// Append a math placeholder and record its ShapeInset.
     void putMath(string expr, bool isDisplay, MathEntry* entry) {
         immutable int idx = logicalPos_;
-        // U+FFFC encoded as UTF-8: EF BF BC (3 bytes)
-        markup_.put("\xEF\xBF\xBC");
+        markup_.put("\xEF\xBF\xBC"); // U+FFFC
         logicalPos_ += 3;
 
         import bind.pango : PANGO_SCALE;
-        insets_ ~= MathInset(
-            expr,
-            isDisplay,
-            idx,
-            cast(int)(entry.w        * PANGO_SCALE),
-            cast(int)(entry.h        * PANGO_SCALE),
-            cast(int)(entry.baseline * PANGO_SCALE),
-            entry.scale);
+        ShapeInset inset;
+        inset.kind         = ShapeKind.Math;
+        inset.byteIndex    = idx;
+        inset.wPango       = cast(int)(entry.w        * PANGO_SCALE);
+        inset.hPango       = cast(int)(entry.h        * PANGO_SCALE);
+        inset.risePango    = cast(int)(entry.baseline * PANGO_SCALE);
+        inset.scale        = entry.scale;
+        inset.mathExpr     = expr;
+        inset.mathIsDisplay = isDisplay;
+        insets_ ~= inset;
     }
 
-    /// Append a fallback monospace rendering for a math expression.
     void putMathFallback(string prefix, string expr) {
         immutable string raw = prefix ~ expr ~ prefix;
         markup_.put("<tt>");
@@ -494,12 +563,52 @@ private struct SpanBuilder {
         logicalPos_ += cast(int)raw.length;
     }
 
+    /// Append an image placeholder and record its ShapeInset.
+    /// The image is scaled to fit within lineHeight pixels tall.
+    void putImage(string url, ImageEntry* entry, int lineHeight) {
+        immutable int idx = logicalPos_;
+        markup_.put("\xEF\xBF\xBC"); // U+FFFC
+        logicalPos_ += 3;
+
+        // Scale so the image height equals lineHeight; never upscale.
+        double scale = 1.0;
+        if (lineHeight > 0 && entry.h > lineHeight)
+            scale = cast(double)lineHeight / entry.h;
+        immutable double dispW = entry.w * scale;
+        immutable double dispH = entry.h * scale;
+
+        import bind.pango : PANGO_SCALE;
+        ShapeInset inset;
+        inset.kind      = ShapeKind.Image;
+        inset.byteIndex = idx;
+        inset.wPango    = cast(int)(dispW * PANGO_SCALE);
+        inset.hPango    = cast(int)(dispH * PANGO_SCALE);
+        inset.risePango = cast(int)(dispH * PANGO_SCALE); // sit on baseline
+        inset.scale     = scale;
+        inset.imageUrl  = url;
+        insets_ ~= inset;
+    }
+
+    void putImageFallback(string alt) {
+        immutable string raw = "[" ~ (alt.length > 0 ? alt : "image") ~ "]";
+        markup_.put(`<span foreground="#9EEEEE">`);
+        markup_.put(escapeMarkup(raw));
+        markup_.put("</span>");
+        logicalPos_ += cast(int)raw.length;
+    }
+
     InlineSpan result() {
         return InlineSpan(markup_.data, insets_);
     }
 }
 
-private void appendSpanInline(ref SpanBuilder b, const ref Inline il, MathCache* mc) {
+private void appendSpanInline(
+    ref SpanBuilder b,
+    const ref Inline il,
+    MathCache*  mc,
+    ImageCache* ic,
+    int         lineHeight)
+{
     import std.format : format;
 
     final switch (il.kind) {
@@ -518,13 +627,13 @@ private void appendSpanInline(ref SpanBuilder b, const ref Inline il, MathCache*
 
     case InlineKind.Bold:
         b.putTag("<b>");
-        foreach (ref c; il.children) appendSpanInline(b, c, mc);
+        foreach (ref c; il.children) appendSpanInline(b, c, mc, ic, lineHeight);
         b.putTag("</b>");
         break;
 
     case InlineKind.Italic:
         b.putTag("<i>");
-        foreach (ref c; il.children) appendSpanInline(b, c, mc);
+        foreach (ref c; il.children) appendSpanInline(b, c, mc, ic, lineHeight);
         b.putTag("</i>");
         break;
 
@@ -536,10 +645,9 @@ private void appendSpanInline(ref SpanBuilder b, const ref Inline il, MathCache*
 
     case InlineKind.Link:
         b.putTag(`<span foreground="#8888CC">`);
-        foreach (ref c; il.children) appendSpanInline(b, c, mc);
+        foreach (ref c; il.children) appendSpanInline(b, c, mc, ic, lineHeight);
         b.putTag("</span>");
         if (il.url.length > 0) {
-            // Logical text:  " (url)"  = 3 + url.length bytes
             b.putTag(format!` <span foreground="#99994C" size="small">(%s)</span>`(
                 escapeMarkup(il.url)));
             b.logicalPos_ += 3 + cast(int)il.url.length;
@@ -547,30 +655,40 @@ private void appendSpanInline(ref SpanBuilder b, const ref Inline il, MathCache*
         break;
 
     case InlineKind.Image:
-        // Render alt text as a coloured placeholder: [alt]
-        immutable string alt = il.text.length > 0 ? il.text : "image";
-        b.putTag(`<span foreground="#9EEEEE">`);
-        b.putChar('[');
-        b.putText(alt);
-        b.putChar(']');
-        b.putTag("</span>");
+        // Inline image (mixed with other text).
+        if (ic !is null) {
+            ImageEntry* entry = ic.lookup(il.url);
+            if (entry !is null && entry.surface !is null) {
+                b.putImage(il.url, entry, lineHeight);
+                break;
+            }
+        }
+        b.putImageFallback(il.text);
         break;
 
     case InlineKind.Math:
     case InlineKind.MathDisplay:
         immutable bool isDisp = (il.kind == InlineKind.MathDisplay);
-        MathEntry* entry = mc.lookup(il.text, isDisp);
+        MathEntry* entry = (mc !is null) ? mc.lookup(il.text, isDisp) : null;
         if (entry !is null && entry.surface !is null)
             b.putMath(il.text, isDisp, entry);
         else
             b.putMathFallback(isDisp ? "$$" : "$", il.text);
         break;
+
+    case InlineKind.Strikethrough:
+        b.putTag("<s>");
+        foreach (ref c; il.children) appendSpanInline(b, c, mc, ic, lineHeight);
+        b.putTag("</s>");
+        break;
+
+    case InlineKind.TaskCheckbox:
+        b.putText(il.checked ? "\u2611 " : "\u2610 ");
+        break;
     }
 }
 
-// ── Inline → Pango markup (plain, no math) ────────────────────────────────────
-// Used for table cells (which have their own rendering path) and wherever
-// a MathCache is unavailable.  Math inlines fall back to monospace $…$.
+// ── Inline → Pango markup (plain, no caches) ──────────────────────────────────
 
 package string inlinesToMarkup(const Inline[] inlines) {
     import std.array : Appender;
@@ -581,8 +699,6 @@ package string inlinesToMarkup(const Inline[] inlines) {
 }
 
 private void appendInline(A)(ref A buf, const ref Inline il) {
-    import std.array : replace;
-
     final switch (il.kind) {
     case InlineKind.Text:
         buf.put(escapeMarkup(il.text));
@@ -609,7 +725,6 @@ private void appendInline(A)(ref A buf, const ref Inline il) {
         buf.put("</tt>");
         break;
     case InlineKind.Link:
-        // Render link text in blue; URL shown in parens, smaller
         buf.put(`<span foreground="#8888CC">`);
         foreach (ref c; il.children) appendInline(buf, c);
         buf.put("</span>");
@@ -620,7 +735,6 @@ private void appendInline(A)(ref A buf, const ref Inline il) {
         }
         break;
     case InlineKind.Image:
-        // Images are rendered separately; inline placeholder is alt text
         buf.put(`<span foreground="#9EEEEE">[`);
         buf.put(escapeMarkup(il.text.length > 0 ? il.text : "image"));
         buf.put(`]</span>`);
@@ -635,6 +749,14 @@ private void appendInline(A)(ref A buf, const ref Inline il) {
         buf.put(escapeMarkup(il.text));
         buf.put(`$$</tt></span>`);
         break;
+    case InlineKind.Strikethrough:
+        buf.put("<s>");
+        foreach (ref c; il.children) appendInline(buf, c);
+        buf.put("</s>");
+        break;
+    case InlineKind.TaskCheckbox:
+        buf.put(il.checked ? "\u2611 " : "\u2610 ");
+        break;
     }
 }
 
@@ -648,9 +770,6 @@ package string escapeMarkup(string s) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Rough single-line height in pixels for a given point size.
-/// The renderer will use Pango's actual measurement; this is just for cursor
-/// advance during the layout pass (before Pango has been called).
 private int estimateTextH(int pts) {
-    return pts * 4 / 3 + 6; // 1pt ≈ 1.333px at 96dpi, +6px leading
+    return pts * 4 / 3 + 6;
 }
