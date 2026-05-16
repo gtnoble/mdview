@@ -10,10 +10,11 @@ import bind.cairo;
 import bind.pango;
 import bind.keysyms;
 import app.document  : Document;
-import app.layout    : layout, docHeight, DrawCmd, FontSpec, MathInset;
+import app.layout    : layout, docHeight, DrawCmd, FontSpec, ShapeInset;
 import app.scroll    : ScrollBar, SCROLL_MARGIN;
 import app.renderer  : Renderer;
 import app.mathrender : MathCache;
+import app.imagerender : ImageCache;
 
 // ── Window constants ──────────────────────────────────────────────────────────
 
@@ -37,6 +38,7 @@ struct Window {
 
     Document    doc;
     MathCache   mathCache;
+    ImageCache  imageCache;
     DrawCmd[]   cmds;
     ScrollBar   scroll;
 
@@ -64,7 +66,9 @@ void runWindow(Document doc) {
     // Pre-render all math expressions to recording surfaces before the first
     // layout pass so the layout engine can query their dimensions.
     w.mathCache.prerender(w.doc);
+    w.imageCache.prerender(w.doc);
     w.renderer.mathCache = &w.mathCache;
+    w.renderer.imageCache = &w.imageCache;
 
     relayout(w);
 
@@ -314,11 +318,11 @@ private void relayout(ref Window w) {
 
     MeasureFuncInsets mfi =
         (string text, FontSpec font, int width, bool isMarkup,
-         const(MathInset)[] insets) =>
+         const(ShapeInset)[] insets) =>
             measureTextHWithInsets(
                 w.cr, w.renderer.fontCache, text, font, width, isMarkup, insets);
 
-    w.cmds = layout(w.doc, w.winW, mf, mfi, &w.mathCache);
+    w.cmds = layout(w.doc, w.winW, mf, mfi, &w.mathCache, &w.imageCache);
     w.scroll.docH  = docHeight(w.cmds);
     w.scroll.viewH = w.winH;
     w.scroll.lineH = 20;
@@ -330,6 +334,7 @@ private void relayout(ref Window w) {
 private void teardown(ref Window w) {
     w.renderer.destroy();
     w.mathCache.destroy();
+    w.imageCache.destroy();
     cairo_destroy(w.cr);
     cairo_surface_destroy(w.surface);
     xcb_key_symbols_free(w.keysyms);

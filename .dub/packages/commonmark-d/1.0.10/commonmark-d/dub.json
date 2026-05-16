@@ -1,0 +1,18 @@
+{
+	"configurations": [
+		{
+			"name": "library",
+			"targetType": "library"
+		}
+	],
+	"description": "Fastest CommonMark and Github Flavoured Markdown parser in D",
+	"importPaths": [
+		"source"
+	],
+	"license": "MIT",
+	"name": "commonmark-d",
+	"sourcePaths": [
+		"source"
+	],
+	"version": "1.0.10"
+}

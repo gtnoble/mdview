@@ -54,6 +54,18 @@ void cairo_surface_destroy(cairo_surface_t* surface);
 void cairo_surface_flush(cairo_surface_t* surface);
 void cairo_surface_mark_dirty(cairo_surface_t* surface);
 
+/// Load a PNG file into a new image surface.
+cairo_surface_t* cairo_image_surface_create_from_png(const(char)* filename);
+
+/// Query surface error status.
+cairo_status_t cairo_surface_status(cairo_surface_t* surface);
+
+/// Access raw pixel data of an image surface.
+ubyte* cairo_image_surface_get_data(cairo_surface_t* surface);
+
+/// Stride (bytes per row) of an image surface.
+int cairo_image_surface_get_stride(cairo_surface_t* surface);
+
 int cairo_image_surface_get_width(cairo_surface_t* surface);
 int cairo_image_surface_get_height(cairo_surface_t* surface);
 

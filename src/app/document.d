@@ -15,6 +15,8 @@ enum InlineKind {
     Image,       /// Inline image; url = src, text = alt
     Math,        /// Inline math span ($...$); text holds raw LaTeX
     MathDisplay, /// Display math span ($$...$$); text holds raw LaTeX
+    Strikethrough, /// GFM strikethrough — ~~text~~; children carry content
+    TaskCheckbox,  /// GFM task-list checkbox; checked field carries state
 }
 
 struct Inline {
@@ -22,6 +24,7 @@ struct Inline {
     string      text;     /// Leaf text content (Text, Code, Image alt)
     string      url;      /// For Link and Image
     Inline[]    children; /// For Bold, Italic, Link (content spans)
+    bool        checked;  /// For TaskCheckbox: true if [x], false if [ ]
 }
 
 // ── Block types ───────────────────────────────────────────────────────────────
@@ -49,6 +52,7 @@ struct Block {
     string    info;       /// Code fence info string (language)
     string    text;       /// Raw text for CodeBlock, Math
     Inline[]  inlines;    /// Inline content for Heading, Paragraph, ListItem, TableCell
+    int       start;      /// For OrderedList: starting number (CommonMark §5.3)
     Block[]   children;   /// Sub-blocks for Blockquote, List, Table, TableRow
     CellAlign align_;     /// TableCell column alignment
 }

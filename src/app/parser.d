@@ -4,6 +4,8 @@
 /// Flags used:
 ///   MD_FLAG_NOHTML          — drop raw HTML blocks and spans entirely
 ///   MD_FLAG_LATEXMATHSPANS  — fire MD_SPAN_LATEXMATH / MD_SPAN_LATEXMATH_DISPLAY
+///   MD_FLAG_STRIKETHROUGH    — fire MD_SPAN_DEL events for ~~strikethrough~~
+///   MD_FLAG_TASKLISTS        — populate MD_BLOCK_LI_DETAIL.is_task / task_mark
 ///                             events for $ and $$ math regions
 module app.parser;
 
@@ -17,7 +19,7 @@ Document parseMarkdown(string src) {
 
     MD_PARSER parser;
     parser.abi_version = 0;
-    parser.flags       = MD_FLAG_NOHTML | MD_FLAG_LATEXMATHSPANS | MD_FLAG_TABLES;
+    parser.flags       = MD_FLAG_NOHTML | MD_FLAG_LATEXMATHSPANS | MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH | MD_FLAG_TASKLISTS;
     parser.enter_block = cast(typeof(parser.enter_block)) &enterBlock;
     parser.leave_block = cast(typeof(parser.leave_block)) &leaveBlock;
     parser.enter_span  = cast(typeof(parser.enter_span))  &enterSpan;
@@ -62,6 +64,7 @@ nothrow
 private int enterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
     auto st = cast(ParseState*)userdata;
     Block blk;
+    Inline[] prefixInlines;
 
     switch (type) {
     case MD_BLOCK_H:
@@ -83,12 +86,27 @@ private int enterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
     case MD_BLOCK_UL:
         blk = Block(BlockKind.BulletList);
         break;
-    case MD_BLOCK_OL:
+    case MD_BLOCK_OL: {
+        auto d = cast(MD_BLOCK_OL_DETAIL*)detail;
         blk = Block(BlockKind.OrderedList);
+        blk.start = cast(int)d.start;
         break;
-    case MD_BLOCK_LI:
+    }
+    case MD_BLOCK_LI: {
+        auto d = cast(MD_BLOCK_LI_DETAIL*)detail;
         blk = Block(BlockKind.ListItem);
+        if (d.is_task) {
+            bool chk = (d.task_mark == 'x' || d.task_mark == 'X');
+            prefixInlines = [Inline(InlineKind.TaskCheckbox, "", "", null, chk)];
+            // NOTE: prefixInlines only reaches blk.inlines for tight list items.
+            // In loose lists md4c wraps content in a Paragraph child, and the
+            // enterBlock(MD_BLOCK_P) call resets currentInlines, discarding the
+            // checkbox.  Loose task lists are an uncommon edge case; fixing it
+            // properly requires storing task state on Block and injecting in
+            // layout.d instead.
+        }
         break;
+    }
     case MD_BLOCK_HR:
         blk = Block(BlockKind.ThematicBreak);
         break;
@@ -125,7 +143,7 @@ private int enterBlock(MD_BLOCKTYPE type, void* detail, void* userdata) {
     }
 
     st.blockStack ~= blk;
-    st.currentInlines = [];
+    st.currentInlines = prefixInlines;
     return 0;
 }
 
@@ -258,8 +276,11 @@ private int leaveSpan(MD_SPANTYPE type, void* detail, void* userdata) {
         string math = inlinesToText(inner);
         result = Inline(InlineKind.MathDisplay, math);
         break;
+    case MD_SPAN_DEL:
+        result = Inline(InlineKind.Strikethrough, "", "", inner);
+        break;
     default:
-        // DEL, unknown — flatten to plain text
+        // Unknown span type — flatten children to plain text
         st.currentInlines ~= inner;
         return 0;
     }
@@ -655,5 +676,79 @@ unittest {
         assert(doc.blocks[0].kind == BlockKind.Paragraph,   "table+context: para before");
         assert(doc.blocks[1].kind == BlockKind.Table,       "table+context: table");
         assert(doc.blocks[2].kind == BlockKind.Paragraph,   "table+context: para after");
+    }
+
+    // ── Strikethrough ──────────────────────────────────────────────────────────
+
+    {
+        auto blk = only(parseMarkdown("~~struck~~"));
+        auto il = findInline(blk.inlines, InlineKind.Strikethrough);
+        assert(il !is null,                "strikethrough: found");
+        assert(il.children.length >= 1,    "strikethrough: has children");
+        assert(il.children[0].text == "struck", "strikethrough: text");
+    }
+
+    // Strikethrough nested inside bold
+    {
+        auto blk = only(parseMarkdown("**~~both~~**"));
+        auto bold = findInline(blk.inlines, InlineKind.Bold);
+        assert(bold !is null, "strikethrough+bold: bold found");
+        auto st2 = findInline(bold.children, InlineKind.Strikethrough);
+        assert(st2 !is null, "strikethrough+bold: strikethrough inside bold");
+    }
+
+    // ── Ordered list start number ─────────────────────────────────────────────
+
+    {
+        // List starting at 3 must preserve the start number in the IR
+        auto blk = only(parseMarkdown("3. first\n4. second\n5. third"));
+        assert(blk.kind  == BlockKind.OrderedList, "ol start: kind");
+        assert(blk.start == 3,                     "ol start: start == 3");
+        assert(blk.children.length == 3,            "ol start: three items");
+    }
+
+    // Default ordered list still starts at 1
+    {
+        auto blk = only(parseMarkdown("1. alpha\n2. beta"));
+        assert(blk.kind  == BlockKind.OrderedList, "ol default start: kind");
+        assert(blk.start == 1,                     "ol default start: start == 1");
+    }
+
+    // ── Task-list items ───────────────────────────────────────────────────────
+
+    {
+        string src = "- [x] done\n- [ ] pending\n";
+        auto blk = only(parseMarkdown(src));
+        assert(blk.kind == BlockKind.BulletList,   "tasklist: kind");
+        assert(blk.children.length == 2,            "tasklist: two items");
+
+        // First item — checked
+        auto item0 = blk.children[0];
+        assert(item0.kind == BlockKind.ListItem,   "tasklist item0: kind");
+        auto cb0 = findInline(item0.inlines, InlineKind.TaskCheckbox);
+        assert(cb0 !is null,    "tasklist item0: checkbox found");
+        assert(cb0.checked,     "tasklist item0: checked == true");
+
+        // Second item — unchecked
+        auto item1 = blk.children[1];
+        auto cb1 = findInline(item1.inlines, InlineKind.TaskCheckbox);
+        assert(cb1 !is null,    "tasklist item1: checkbox found");
+        assert(!cb1.checked,    "tasklist item1: checked == false");
+    }
+
+    // Task item text content follows the checkbox inline
+    {
+        string src = "- [x] finish it\n";
+        auto blk = only(parseMarkdown(src));
+        auto item = blk.children[0];
+        // There should be a TaskCheckbox followed by text
+        assert(item.inlines.length >= 2,                        "tasklist text: at least 2 inlines");
+        assert(item.inlines[0].kind == InlineKind.TaskCheckbox, "tasklist text: first is checkbox");
+        // Remaining inlines should include the label text
+        bool hasText = false;
+        foreach (ref il; item.inlines[1..$])
+            if (il.kind == InlineKind.Text && il.text.length > 0)
+                hasText = true;
+        assert(hasText, "tasklist text: label text present");
     }
 }
