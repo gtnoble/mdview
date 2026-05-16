@@ -15,6 +15,8 @@
         "-l:libpango-1.0.so.0",
         "-l:libpangocairo-1.0.so.0",
         "-l:libxcb-keysyms.so.1",
-        "-l:libxcb-icccm.so.4"
+        "-l:libxcb-icccm.so.4",
+        "-l:liblasem-0.6.so.0",
+        "-rpath=/usr/local/lib/x86_64-linux-gnu"
     ]
 }

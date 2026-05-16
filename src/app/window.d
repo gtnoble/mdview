@@ -10,9 +10,10 @@ import bind.cairo;
 import bind.pango;
 import bind.keysyms;
 import app.document  : Document;
-import app.layout    : layout, docHeight, DrawCmd, FontSpec;
+import app.layout    : layout, docHeight, DrawCmd, FontSpec, MathInset;
 import app.scroll    : ScrollBar, SCROLL_MARGIN;
 import app.renderer  : Renderer;
+import app.mathrender : MathCache;
 
 // ── Window constants ──────────────────────────────────────────────────────────
 
@@ -35,6 +36,7 @@ struct Window {
     Renderer           renderer;
 
     Document    doc;
+    MathCache   mathCache;
     DrawCmd[]   cmds;
     ScrollBar   scroll;
 
@@ -58,6 +60,12 @@ void runWindow(Document doc) {
     createWindow(w);
     setupAtoms(w);
     createCairoSurface(w);
+
+    // Pre-render all math expressions to recording surfaces before the first
+    // layout pass so the layout engine can query their dimensions.
+    w.mathCache.prerender(w.doc);
+    w.renderer.mathCache = &w.mathCache;
+
     relayout(w);
 
     xcb_map_window(w.conn, w.win);
@@ -298,15 +306,19 @@ private void redraw(ref Window w) {
 }
 
 private void relayout(ref Window w) {
-    import app.layout    : MeasureFunc;
-    import app.renderer  : measureTextH;
+    import app.layout    : MeasureFunc, MeasureFuncInsets;
+    import app.renderer  : measureTextH, measureTextHWithInsets;
 
-    // Build the measurement oracle: closes over the Cairo context and the
-    // renderer's font cache so layout can ask Pango for real block heights.
     MeasureFunc mf = (string text, FontSpec font, int width, bool isMarkup) =>
         measureTextH(w.cr, w.renderer.fontCache, text, font, width, isMarkup);
 
-    w.cmds = layout(w.doc, w.winW, mf);
+    MeasureFuncInsets mfi =
+        (string text, FontSpec font, int width, bool isMarkup,
+         const(MathInset)[] insets) =>
+            measureTextHWithInsets(
+                w.cr, w.renderer.fontCache, text, font, width, isMarkup, insets);
+
+    w.cmds = layout(w.doc, w.winW, mf, mfi, &w.mathCache);
     w.scroll.docH  = docHeight(w.cmds);
     w.scroll.viewH = w.winH;
     w.scroll.lineH = 20;
@@ -317,6 +329,7 @@ private void relayout(ref Window w) {
 
 private void teardown(ref Window w) {
     w.renderer.destroy();
+    w.mathCache.destroy();
     cairo_destroy(w.cr);
     cairo_surface_destroy(w.surface);
     xcb_key_symbols_free(w.keysyms);

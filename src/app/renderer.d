@@ -2,16 +2,32 @@
 ///
 /// Takes the flat list of DrawCmds from the layout engine and paints them
 /// onto a Cairo context, applying the current scroll offset.
+///
+/// Math rendering
+/// ──────────────
+/// TextSpan DrawCmds that contain inline math carry a MathInset[] array.
+/// For each inset the renderer installs a PangoAttrShape attribute at the
+/// U+FFFC placeholder position so Pango reserves exactly the right amount of
+/// space when it wraps lines.  After pango_cairo_show_layout() it queries
+/// pango_layout_index_to_pos() to find the final screen coordinate of each
+/// placeholder and paints the corresponding recording surface there.
+///
+/// Standalone display math is emitted by the layout engine as a MathImage
+/// DrawCmd; the renderer simply replays the recording surface at the
+/// specified position.
 module app.renderer;
 
 import bind.cairo;
 import bind.pango;
-import app.document : Block, CellAlign;
-import app.layout : DrawCmd, DrawKind, Colour, FontSpec, BODY_FONT, FG, BG,
-                    TBL_HEAD_BG, TBL_ALT_BG, TBL_BORDER,
-                    TBL_PAD_H, TBL_PAD_V, TBL_MIN_ROW,
-                    SCROLL_BG, SCROLL_IND, inlinesToMarkup;
-import app.scroll : ScrollBar, SCROLL_WID, SCROLL_MARGIN;
+import app.document   : Block, CellAlign;
+import app.mathrender  : MathCache, MathEntry;
+import app.layout     : DrawCmd, DrawKind, MathInset, InlineSpan, buildSpan,
+                        Colour, FontSpec,
+                        BODY_FONT, MONO_FONT, CODE_BG, CODE_FG, FG, BG,
+                        TBL_HEAD_BG, TBL_ALT_BG, TBL_BORDER,
+                        TBL_PAD_H, TBL_PAD_V, TBL_MIN_ROW,
+                        SCROLL_BG, SCROLL_IND, inlinesToMarkup;
+import app.scroll     : ScrollBar, SCROLL_WID, SCROLL_MARGIN;
 
 // ── Font cache ────────────────────────────────────────────────────────────────
 
@@ -48,7 +64,8 @@ private struct FontCache {
 // ── Renderer ──────────────────────────────────────────────────────────────────
 
 struct Renderer {
-    package FontCache fontCache;
+    package FontCache  fontCache;
+    package MathCache* mathCache;  /// Set by window before first paint
 
     /// Paint the full scene: background, scroll strip, then document content
     /// clipped to the content area.
@@ -113,17 +130,142 @@ struct Renderer {
         case DrawKind.TableBlock:
             drawTable(cr, cmd);
             break;
+
+        case DrawKind.MathImage:
+            drawMathImage(cr, cmd);
+            break;
         }
     }
 
     // ── Text rendering ────────────────────────────────────────────────────────
 
     private void drawText(cairo_t* cr, const ref DrawCmd cmd) {
-        import std.string : toStringz;
         cairo_move_to(cr, cmd.x, cmd.y);
         setColour(cr, cmd.fg);
-        paintLayout(cr, cmd.text, cmd.font, cmd.w,
-                    PangoAlignment.PANGO_ALIGN_LEFT, cmd.isMarkup);
+
+        if (cmd.mathInsets.length > 0)
+            paintLayoutWithMath(cr, cmd.x, cmd.y, cmd.w,
+                                cmd.text, cmd.font,
+                                PangoAlignment.PANGO_ALIGN_LEFT,
+                                cmd.mathInsets);
+        else
+            paintLayout(cr, cmd.text, cmd.font, cmd.w,
+                        PangoAlignment.PANGO_ALIGN_LEFT, cmd.isMarkup);
+    }
+
+    /// Paint a Pango layout that contains inline math placeholders.
+    ///
+    /// Strategy:
+    ///  1. Set markup (which also sets text and markup-derived attributes).
+    ///  2. Copy the existing attr list so we can add shape attributes without
+    ///     discarding the bold/italic/colour formatting from the markup.
+    ///  3. Insert a PangoAttrShape for each U+FFFC placeholder.
+    ///  4. Show the layout — Pango renders text; placeholders are blank space.
+    ///  5. For each placeholder, query its final screen position with
+    ///     pango_layout_index_to_pos() and paint the recording surface there.
+    private void paintLayoutWithMath(
+        cairo_t* cr,
+        int x, int y, int w,
+        string markup, FontSpec font,
+        PangoAlignment alignment,
+        const(MathInset)[] insets)
+    {
+        import std.string : toStringz;
+
+        auto layout = pango_cairo_create_layout(cr);
+        scope(exit) g_object_unref(layout);
+
+        pango_layout_set_font_description(layout, fontCache.get(font));
+        if (w > 0)
+            pango_layout_set_width(layout, w * PANGO_SCALE);
+        pango_layout_set_wrap(layout, PangoWrapMode.PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_alignment(layout, alignment);
+
+        // Set markup — this parses tags and sets the text + initial attrs.
+        pango_layout_set_markup(layout, markup.toStringz, -1);
+
+        // Copy the markup-derived attr list so we can append shape attrs.
+        auto existing  = pango_layout_get_attributes(layout); // borrowed
+        auto attrList  = (existing !is null)
+            ? pango_attr_list_copy(existing)
+            : pango_attr_list_new();
+        scope(exit) pango_attr_list_unref(attrList);
+
+        foreach (ref inset; insets) {
+            // ink_rect / logical_rect in Pango units, y relative to baseline:
+            //   negative y  → above the baseline (ascent side)
+            //   height      → total height of the image
+            PangoRectangle ink = {
+                0,
+                -inset.risePango,   // top of image is 'baseline' px above baseline
+                inset.wPango,
+                inset.hPango
+            };
+            PangoRectangle logical = ink;   // allocate same space as ink
+
+            PangoAttribute* attr = pango_attr_shape_new(&ink, &logical);
+            attr.start_index = cast(uint) inset.byteIndex;
+            attr.end_index   = cast(uint)(inset.byteIndex + 3); // U+FFFC = 3 bytes
+            pango_attr_list_insert(attrList, attr);
+        }
+
+        pango_layout_set_attributes(layout, attrList);
+
+        cairo_move_to(cr, x, y);
+        // Paint text (placeholders render as correctly-sized blank space).
+        pango_cairo_show_layout(cr, layout);
+
+        // Overlay each math recording surface at the placeholder's position.
+        if (mathCache is null) return;
+
+        foreach (ref inset; insets) {
+            MathEntry* entry = mathCache.lookup(inset.expr, inset.isDisplay);
+            if (entry is null || entry.surface is null) continue;
+
+            PangoRectangle pos;
+            pango_layout_index_to_pos(layout, inset.byteIndex, &pos);
+
+            // pos.x / pos.y are in Pango units from the layout origin.
+            // pos.y is the y of the TOP of the character's logical rectangle,
+            // which for our shape attribute equals baseline - rise — i.e.,
+            // the top of the math image in layout coordinates.
+            immutable double imgX = x + cast(double)pos.x / PANGO_SCALE;
+            immutable double imgY = y + cast(double)pos.y / PANGO_SCALE;
+
+            cairo_save(cr);
+            cairo_translate(cr, imgX, imgY);
+            if (inset.scale != 1.0)
+                cairo_scale(cr, inset.scale, inset.scale);
+            cairo_set_source_surface(cr, entry.surface, 0.0, 0.0);
+            cairo_paint(cr);
+            cairo_restore(cr);
+        }
+    }
+
+    // ── Standalone math image ─────────────────────────────────────────────────
+
+    private void drawMathImage(cairo_t* cr, const ref DrawCmd cmd) {
+        if (mathCache is null) return fallbackMath(cr, cmd);
+
+        MathEntry* entry = mathCache.lookup(cmd.mathExpr, cmd.mathIsDisplay);
+        if (entry is null || entry.surface is null) return fallbackMath(cr, cmd);
+
+        cairo_save(cr);
+        cairo_translate(cr, cmd.x, cmd.y);
+        if (entry.scale != 1.0)
+            cairo_scale(cr, entry.scale, entry.scale);
+        cairo_set_source_surface(cr, entry.surface, 0.0, 0.0);
+        cairo_paint(cr);
+        cairo_restore(cr);
+    }
+
+    private void fallbackMath(cairo_t* cr, const ref DrawCmd cmd) {
+        import std.string : toStringz;
+        string fb = "$$" ~ cmd.mathExpr ~ "$$";
+        cairo_move_to(cr, cmd.x, cmd.y);
+        setColour(cr, CODE_FG);
+        paintLayout(cr, fb, MONO_FONT, cmd.w,
+                    PangoAlignment.PANGO_ALIGN_LEFT, false);
     }
 
     // ── Table rendering (two-pass: measure then draw) ─────────────────────────
@@ -165,8 +307,9 @@ struct Renderer {
             foreach (ci, ref cell; row.children) {
                 if (cast(int)ci >= numCols) break;
                 immutable int cw  = cellWidth(totalW, numCols, cast(int)ci, colW, padH);
-                string markup = cellMarkup(cell, isHeader);
-                int h = measureH(cr, markup, cw, BODY_FONT) + padV * 2;
+                auto span = buildSpan(cell.inlines, mathCache);
+                string markup = isHeader ? "<b>" ~ span.markup ~ "</b>" : span.markup;
+                int h = measureHWithInsets(cr, markup, cw, BODY_FONT, span.insets) + padV * 2;
                 if (h > rowH) rowH = h;
             }
             if (rowH < TBL_MIN_ROW) rowH = TBL_MIN_ROW;
@@ -181,12 +324,18 @@ struct Renderer {
                 if (cast(int)ci >= numCols) break;
                 immutable int cx = x + cast(int)ci * colW;
                 immutable int cw = cellWidth(totalW, numCols, cast(int)ci, colW, padH);
-                string markup     = cellMarkup(cell, isHeader);
+                auto span = buildSpan(cell.inlines, mathCache);
+                string markup = isHeader ? "<b>" ~ span.markup ~ "</b>" : span.markup;
                 immutable PangoAlignment cellAlign = pangoAlign(cell.align_);
 
                 setColour(cr, FG);
-                cairo_move_to(cr, cx + padH, y + padV);
-                paintLayout(cr, markup, BODY_FONT, cw, cellAlign, true);
+                if (span.insets.length > 0)
+                    paintLayoutWithMath(cr, cx + padH, y + padV, cw,
+                                        markup, BODY_FONT, cellAlign, span.insets);
+                else {
+                    cairo_move_to(cr, cx + padH, y + padV);
+                    paintLayout(cr, markup, BODY_FONT, cw, cellAlign, true);
+                }
             }
 
             y += rowH;
@@ -249,6 +398,14 @@ struct Renderer {
         return h;
     }
 
+    /// Measure height of a markup string, applying PangoAttrShape for math.
+    private int measureHWithInsets(
+        cairo_t* cr, string markup, int width, FontSpec font,
+        const(MathInset)[] insets)
+    {
+        return measureTextHWithInsets(cr, fontCache, markup, font, width, true, insets);
+    }
+
     /// Usable cell content width for column ci.
     private int cellWidth(
         int totalW, int numCols, int ci, int colW, int padH) const nothrow @nogc
@@ -256,12 +413,6 @@ struct Renderer {
         if (ci == numCols - 1)
             return totalW - ci * colW - padH * 2;  // last col takes remainder
         return colW - padH * 2;
-    }
-
-    /// Build Pango markup for one cell, bolding header cells.
-    private string cellMarkup(const ref Block cell, bool isHeader) {
-        string m = inlinesToMarkup(cell.inlines);
-        return isHeader ? "<b>" ~ m ~ "</b>" : m;
     }
 
     /// Map CellAlign to PangoAlignment.
@@ -282,11 +433,10 @@ struct Renderer {
     }
 }
 
-// ── Package-level measurement oracle ──────────────────────────────────────────
+// ── Package-level measurement oracles ─────────────────────────────────────────
 
 /// Measure the pixel height a block of text would occupy at the given width.
-/// Called by the layout engine (via a MeasureFunc delegate) so it can advance
-/// the cursor by the correct amount for each block.
+/// Called by the layout engine via a MeasureFunc delegate.
 package int measureTextH(
     cairo_t* cr, ref FontCache fc,
     string text, FontSpec font, int width, bool isMarkup)
@@ -302,6 +452,60 @@ package int measureTextH(
         pango_layout_set_markup(layout, text.toStringz, -1);
     else
         pango_layout_set_text(layout, text.toStringz, -1);
+    int w, h;
+    pango_layout_get_pixel_size(layout, &w, &h);
+    return h;
+}
+
+/// Measure the pixel height of a text block that contains inline math.
+///
+/// Installs PangoAttrShape attributes for each MathInset so that Pango's
+/// line-breaking accounts for the true dimensions of each math image.
+/// This is what the layout engine uses via the MeasureFuncInsets delegate.
+package int measureTextHWithInsets(
+    cairo_t* cr, ref FontCache fc,
+    string text, FontSpec font, int width, bool isMarkup,
+    const(MathInset)[] insets)
+{
+    import std.string : toStringz;
+
+    auto layout = pango_cairo_create_layout(cr);
+    scope(exit) g_object_unref(layout);
+
+    pango_layout_set_font_description(layout, fc.get(font));
+    if (width > 0)
+        pango_layout_set_width(layout, width * PANGO_SCALE);
+    pango_layout_set_wrap(layout, PangoWrapMode.PANGO_WRAP_WORD_CHAR);
+
+    if (isMarkup)
+        pango_layout_set_markup(layout, text.toStringz, -1);
+    else
+        pango_layout_set_text(layout, text.toStringz, -1);
+
+    // Copy the attr list set by set_markup (if any) so we can append
+    // shape attrs without losing bold/italic/colour formatting.
+    auto existing = pango_layout_get_attributes(layout); // borrowed
+    auto attrList = (existing !is null)
+        ? pango_attr_list_copy(existing)
+        : pango_attr_list_new();
+    scope(exit) pango_attr_list_unref(attrList);
+
+    foreach (ref inset; insets) {
+        PangoRectangle ink = {
+            0,
+            -inset.risePango,
+            inset.wPango,
+            inset.hPango
+        };
+        PangoRectangle logical = ink;
+        PangoAttribute* attr = pango_attr_shape_new(&ink, &logical);
+        attr.start_index = cast(uint) inset.byteIndex;
+        attr.end_index   = cast(uint)(inset.byteIndex + 3);
+        pango_attr_list_insert(attrList, attr);
+    }
+
+    pango_layout_set_attributes(layout, attrList);
+
     int w, h;
     pango_layout_get_pixel_size(layout, &w, &h);
     return h;

@@ -95,3 +95,30 @@ void cairo_stroke(cairo_t* cr);
 
 void cairo_set_line_width(cairo_t* cr, double width);
 void cairo_set_operator(cairo_t* cr, cairo_operator_t op);
+
+// ── Recording surfaces ────────────────────────────────────────────────────────
+
+/// Content type for a recording surface.
+/// Use CAIRO_CONTENT_COLOR_ALPHA so math glyphs composite over any background.
+enum cairo_content_t : int {
+    CAIRO_CONTENT_COLOR       = 0x1000,
+    CAIRO_CONTENT_ALPHA       = 0x2000,
+    CAIRO_CONTENT_COLOR_ALPHA = 0x3000,
+}
+
+/// Axis-aligned bounding rectangle — used to bound recording surfaces.
+/// Pass null for extents to get an unbounded recording surface.
+struct cairo_rectangle_t {
+    double x, y, width, height;
+}
+
+/// Create a recording surface.  extents may be null for unbounded.
+cairo_surface_t* cairo_recording_surface_create(
+    cairo_content_t content,
+    const(cairo_rectangle_t)* extents);
+
+/// Query the ink bounding box of everything drawn on a recording surface.
+void cairo_recording_surface_ink_extents(
+    cairo_surface_t* surface,
+    double* x0, double* y0,
+    double* width, double* height);

@@ -49,6 +49,26 @@ enum PangoEllipsizeMode : int {
     PANGO_ELLIPSIZE_END   = 3,
 }
 
+// ── PangoRectangle ────────────────────────────────────────────────────────────
+
+/// All fields are in Pango units (PANGO_SCALE units per pixel).
+/// When used as a shape ink/logical rect, y is relative to the text baseline:
+///   negative  → above the baseline (ascent)
+///   positive  → below the baseline (descent)
+struct PangoRectangle {
+    int x, y, width, height;
+}
+
+// ── PangoAttribute ────────────────────────────────────────────────────────────
+
+/// Partial view of PangoAttribute sufficient to set byte-range fields.
+/// The klass pointer must not be touched; only start_index / end_index.
+struct PangoAttribute {
+    void* klass;        /// opaque — do not access
+    uint  start_index;  /// byte index in logical text (inclusive)
+    uint  end_index;    /// byte index in logical text (exclusive)
+}
+
 // ── PangoFontDescription ──────────────────────────────────────────────────────
 
 PangoFontDescription* pango_font_description_new();
@@ -83,6 +103,43 @@ const(PangoFontDescription)* pango_layout_get_font_description(
 void pango_layout_get_size(PangoLayout* layout, int* width, int* height);
 void pango_layout_get_pixel_size(PangoLayout* layout, int* width, int* height);
 int  pango_layout_get_line_count(PangoLayout* layout);
+
+// ── Attribute lists ───────────────────────────────────────────────────────────
+
+PangoAttrList*  pango_attr_list_new();
+void            pango_attr_list_unref(PangoAttrList* list);
+
+/// Returns a borrowed reference to the layout's current attribute list.
+/// Caller must pango_attr_list_copy() before modifying.
+PangoAttrList*  pango_layout_get_attributes(PangoLayout* layout);
+PangoAttrList*  pango_attr_list_copy(PangoAttrList* list);
+
+/// Transfer ownership of attr into list.  Do not free attr after this call.
+void            pango_attr_list_insert(PangoAttrList* list, PangoAttribute* attr);
+
+void            pango_layout_set_attributes(PangoLayout* layout, PangoAttrList* attrs);
+
+// ── Shape attributes ──────────────────────────────────────────────────────────
+
+/// Reserve a rectangular hole in the text stream for an embedded image.
+/// ink_rect  — tight bounding box of the image (may equal logical_rect)
+/// logical_rect — space Pango allocates for the image (used for line-breaking)
+/// Both rectangles are in Pango units; y is relative to the text baseline.
+///
+/// After creation, set attr.start_index / end_index to the UTF-8 byte range
+/// of the U+FFFC placeholder character (always 3 bytes).
+PangoAttribute* pango_attr_shape_new(
+    const(PangoRectangle)* ink_rect,
+    const(PangoRectangle)* logical_rect);
+
+// ── Position query ────────────────────────────────────────────────────────────
+
+/// Return the position (in Pango units from the layout origin) occupied by
+/// the grapheme at the given UTF-8 byte index in the layout's plain text.
+/// pos.x / PANGO_SCALE → screen x (from layout origin)
+/// pos.y / PANGO_SCALE → screen y of the TOP of the character's logical rect
+void pango_layout_index_to_pos(
+    PangoLayout* layout, int index_, PangoRectangle* pos);
 
 // ── PangoCairo ───────────────────────────────────────────────────────────────
 
